@@ -12,7 +12,16 @@ if [ "$mode" != --ui-only ]; then
  if command -v apk >/dev/null; then
   apk update && apk add $packages || exit 1
  elif command -v opkg >/dev/null; then
-  opkg update && opkg install $packages || exit 1
+  installed=$(opkg list-installed | awk '{print $1}')
+  missing=''
+  for pkg in $packages; do
+   if ! printf '%s\n' "$installed" | grep -Fxq "$pkg"; then
+    missing="$missing $pkg"
+   fi
+  done
+  if [ -n "$missing" ]; then
+   opkg update && opkg install $missing || exit 1
+  fi
  else echo 'opkg or apk required'; exit 1; fi
 fi
 for bin in rpcd ubus jsonfilter flock wget ip nc; do command -v "$bin" >/dev/null || { echo "Missing $bin"; exit 1; }; done
