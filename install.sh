@@ -93,7 +93,7 @@ route=0; ip -4 route get 1.1.1.1 | grep -q "dev $dev " && route=1
 json_add_boolean via4g "$route"
 if [ "$2" = probe ]; then
  good=0
- if [ "$route" = 1 ] && ping -c1 -W2 -I "$dev" 1.1.1.1 >/dev/null 2>&1; then good=1; fi
+ if ping -c1 -W2 -I "$dev" 1.1.1.1 >/dev/null 2>&1; then good=1; fi
  json_add_boolean reachable "$good"; json_dump; exit 0
 fi
 generic(){
@@ -113,8 +113,12 @@ if [ "$vid" = 19d2 ] && [ "$2" = status ]; then
  generic zte "$2"
 fi
 [ "$vid" = 12d1 ] || generic usb "$2"
-if [ -f /var/run/omni4g-proxy ] && [ "$(cat /var/run/omni4g-proxy)" = "$gw" ]; then
- json_add_string proxy "$(uci -q get network.modemui.ipaddr)"
+if [ -s /var/run/omni4g-proxy ]; then
+ read -r target bind </var/run/omni4g-proxy
+ [ -n "$bind" ] || bind=$(uci -q get network.modemui.ipaddr)
+ if [ "$target" = "$gw" ] && netstat -lnt | awk -v addr="$bind:8088" '$4==addr {ok=1} END{exit !ok}'; then
+  json_add_string proxy "$bind"
+ fi
 fi
 base=http://$gw/api
 get(){
@@ -208,7 +212,7 @@ function controls(s){
  btn(enabled?'Отключить интернет':'Подключить интернет',function(){act(enabled?'disconnect':'connect');}),
  btn('Проверить интернет',function(){act('probe');}),
  E('span',{style:'margin-left:auto'},mode?'Режим сети':''),mode?sel:null,mode?btn('Применить',function(){if(sel.value&&sel.value!==mode)act(sel.value);}):null]),
- E('div',{style:'margin-top:10px'},!s.via4g?'Маршрут через модем не выбран':!enabled?'Мобильные данные отключены':s.ConnectionStatus!=='901'?'Ожидание подключения':probeText||'Маршрут через модем выбран'),
+ E('div',{style:'margin-top:10px'},!enabled?'Мобильные данные отключены':s.ConnectionStatus!=='901'?'Ожидание подключения':(probeText||'Проверка соединения…')+(s.via4g?'':' · Основной маршрут через другую сеть')),
  E('small',{id:'om-note',role:'status'},[document.createTextNode(notice)])]);
 }
 function size(n) {
@@ -257,7 +261,7 @@ function panel(s){
  var sig=E('span',{'class':'om-signal'});
  if(s.SignalIcon)for(var i=1;i<=5;i++)sig.appendChild(E('i',{style:'height:'+(i*5+4)+'px;opacity:'+(i<=bars?1:0.22)}));
  var radio=s.radio||(s.CurrentNetworkType==='19'||/^10[01]$/.test(s.CurrentNetworkTypeEx)?'4G LTE':s.CurrentNetworkType==='4'?'3G':'Мобильная сеть');
- var url='http://'+(s.proxy?s.proxy+':8088/html/home.html':s.gateway+'/');
+ var url='http://'+(s.proxy?s.proxy+':8088/html/index.html':s.gateway+'/');
  var now=Date.now();
  if(!hi){
   if(lastTraffic&&now-lastTraffic.time>800){
@@ -295,9 +299,9 @@ return view.extend({
  function update(){
  if(busy||(box.querySelector('select:focus') && !selected))return;
  return status4g().then(function(s){
- if(!s.online||!s.via4g||(s.api==='hilink'&&s.ConnectionStatus!=='901')){probeText='';lastProbe=0;}
+ if(!s.online||(s.api==='hilink'&&s.ConnectionStatus!=='901')){probeText='';lastProbe=0;}
  if(!busy&&!(box.querySelector('select:focus') && !selected))box.replaceChildren(panel(s));
- if(!busy&&s.online&&s.via4g&&s.ConnectionStatus==='901'&&Date.now()-lastProbe>60000){
+ if(!busy&&s.online&&s.ConnectionStatus==='901'&&Date.now()-lastProbe>60000){
  lastProbe=Date.now();
  return actions.probe().then(function(r){probeText=r.reachable?'Интернет через 4G доступен':'Нет ответа от 1.1.1.1 через модем';if(!busy&&!(box.querySelector('select:focus') && !selected))box.replaceChildren(panel(s));}).catch(function(){probeText='Проверка недоступна';});
  }
@@ -339,6 +343,43 @@ uci show network | grep -Fq "'$d'" && exit 0
 uci set network.modem4g.device="$d" && uci commit network && ubus call network reload >/dev/null
 )
 MTM_EOF
+cat > "$work/lanaddr" <<'MTM_EOF'
+#!/bin/sh
+# Use a separate LAN address so LuCI cookies never go to the modem.
+pick_address() {
+ local start limit candidate reserved
+ [ "$(uci -q get dhcp.lan.interface)" = lan ] || return 1
+ [ "$(uci -q get dhcp.lan.ignore)" != 1 ] || return 1
+ start=$(uci -q get dhcp.lan.start) || return 1
+ limit=$(uci -q get dhcp.lan.limit) || return 1
+ reserved=$(uci -q show dhcp | grep -F '.ip=')
+ for candidate in $(awk -v ip="$lanip" -v mask="$mask" -v s="$start" -v n="$limit" 'BEGIN{
+  if(mask !~ /^(24|25|26|27|28)$/ || s !~ /^[0-9]+$/ || n !~ /^[0-9]+$/ || n<1)exit
+  split(ip,a,"."); size=2^(32-mask); base=int(a[4]/size)*size
+  for(i=0;i<size-2;i++){
+   h=1+((7+i)%(size-2))
+   if(h+base!=a[4] && (h<s || h>=s+n)) print a[1]"."a[2]"."a[3]"."(base+h)
+  }
+ }' | head -5); do
+  echo "$reserved" | grep -Fwq "$candidate" && continue
+  ip -4 route get "$candidate" | grep -Fq "$candidate dev $lan " || continue
+  ping -I "$lan" -c1 -W1 "$candidate" >/dev/null 2>&1 && continue
+  # Even hosts blocking ICMP answer ARP. Require failed neighbour resolution.
+  sleep 3
+  ip neigh show dev "$lan" | awk -v ip="$candidate" '$1==ip && $NF=="FAILED"{ok=1} END{exit !ok}' || continue
+  echo "$candidate"
+  return 0
+ done
+ return 1
+}
+MTM_EOF
+cat > "$work/iface" <<'MTM_EOF'
+#!/bin/sh
+case "$INTERFACE:$ACTION" in
+ lan:ifup|modemui:ifup|modem4g:ifup|modem4g:ifupdate) /etc/init.d/omni4g restart ;;
+ lan:ifdown|modemui:ifdown|modem4g:ifdown) /etc/init.d/omni4g stop ;;
+esac
+MTM_EOF
 cat > "$work/proxy" <<'MTM_EOF'
 #!/bin/sh /etc/rc.common
 START=98
@@ -347,9 +388,21 @@ start_service(){
  . /usr/lib/omni4g/detect
  find_modem || return 0
  [ "$vid" = 12d1 ] || return 0
- bind=$(uci -q get network.modemui.ipaddr)
- case "$bind" in ''|*[!0-9.]*) return 0;; esac
- ip -4 addr show | grep -Fq "inet $bind/32 " || return 0
+ lanstate=$(ifstatus lan) || return 0
+ lan=$(echo "$lanstate" | jsonfilter -e '@.l3_device')
+ lanip=$(echo "$lanstate" | jsonfilter -e '@["ipv4-address"][0].address')
+ mask=$(echo "$lanstate" | jsonfilter -e '@["ipv4-address"][0].mask')
+ [ -n "$lan" ] && [ -n "$lanip" ] || return 0
+ if uci -q get network.modemui >/dev/null; then
+  bind=$(uci -q get network.modemui.ipaddr)
+  case "$bind" in ''|*[!0-9.]*) return 0;; esac
+  ip -4 addr show dev "$lan" | grep -Fq "inet $bind/32 " || return 0
+ else
+  . /usr/lib/omni4g/lanaddr
+  bind=$(pick_address) || return 0
+  ip addr add "$bind/32" dev "$lan" || return 0
+  echo "$bind $lan" >/var/run/omni4g-alias
+ fi
  cat > /var/run/omni4g.conf <<EOF
 server.modules = ("mod_proxy")
 server.bind = "$bind"
@@ -366,17 +419,24 @@ server.upload-dirs = ("/tmp")
  proxy.header = ( "map-host-request" => ( "-" => "$gw" ), "map-host-response" => ( "$gw" => "-" ) )
 }
 EOF
- /usr/lib/omni4g/lighttpd -tt -m /usr/lib/omni4g -f /var/run/omni4g.conf || return 1
+ /usr/lib/omni4g/lighttpd -tt -m /usr/lib/omni4g -f /var/run/omni4g.conf || { stop_service; return 1; }
  procd_open_instance
  procd_set_param command /usr/lib/omni4g/lighttpd -D -m /usr/lib/omni4g -f /var/run/omni4g.conf
  procd_set_param respawn 3600 5 3
  procd_set_param stderr 1
  procd_close_instance
- echo "$gw" >/var/run/omni4g-proxy
+ echo "$gw $bind" >/var/run/omni4g-proxy
 }
-stop_service(){ rm -f /var/run/omni4g-proxy; }
+stop_service(){
+ rm -f /var/run/omni4g-proxy /var/run/mtm4g/status
+ if [ -s /var/run/omni4g-alias ]; then
+  read -r addr dev </var/run/omni4g-alias
+  ip addr del "$addr/32" dev "$dev" 2>/dev/null || true
+  rm -f /var/run/omni4g-alias
+ fi
+}
 MTM_EOF
-for f in modem4g detect autonet proxy; do sh -n "$work/$f"; done
+for f in modem4g detect autonet proxy lanaddr iface; do sh -n "$work/$f"; done
 put(){
  if [ -e "$2" ] && [ ! -e "/usr/lib/omni4g/backup-$1" ] && ! cmp -s "$work/$1" "$2"; then cp "$2" "/usr/lib/omni4g/backup-$1"; chmod 600 "/usr/lib/omni4g/backup-$1"; fi
  cp "$work/$1" "$2.tmp"
@@ -388,11 +448,6 @@ put modem4g /usr/libexec/rpcd/omni.modem4g 755
 put modem4g.js /www/luci-static/resources/view/modem4g.js 644
 put menu.json /usr/share/luci/menu.d/luci-app-modem4g.json 644
 put acl.json /usr/share/rpcd/acl.d/luci-app-modem4g.json 644
-# Upgrade only the existing optional HiLink proxy. Default installs link directly.
-if [ -x /usr/lib/omni4g/lighttpd ] && [ -f /etc/init.d/omni4g ]; then
- put proxy /etc/init.d/omni4g 755
- /etc/init.d/omni4g restart
-fi
 if [ "$mode" != --ui-only ]; then
  if [ -n "$(uci changes network)$(uci changes firewall)" ]; then
   echo 'Pending UCI changes. Skipping network setup.'
@@ -411,6 +466,36 @@ if [ "$mode" != --ui-only ]; then
  fi
  put autonet /etc/hotplug.d/net/95-mtm4g 755
  for d in /sys/class/net/*; do ACTION=add INTERFACE=$(basename "$d") sh /etc/hotplug.d/net/95-mtm4g; done
+ # Keep existing private binaries on small systems. Do not start a second HTTP server on port 80.
+ if [ ! -x /usr/lib/omni4g/lighttpd ] || [ ! -f /usr/lib/omni4g/mod_proxy.so ]; then
+  if [ ! -f /usr/lib/lighttpd/mod_proxy.so ]; then
+   if command -v apk >/dev/null; then
+    apk add --no-scripts lighttpd lighttpd-mod-proxy || echo 'Proxy packages unavailable'
+   else
+    fresh=0
+    [ -e /etc/init.d/lighttpd ] || fresh=1
+    (opkg update && opkg install lighttpd lighttpd-mod-proxy) || echo 'Proxy packages unavailable'
+    if [ "$fresh" = 1 ] && [ -x /etc/init.d/lighttpd ]; then
+     /etc/init.d/lighttpd stop || true
+     /etc/init.d/lighttpd disable || true
+    fi
+   fi
+  fi
+  if [ -x /usr/sbin/lighttpd ] && [ -f /usr/lib/lighttpd/mod_proxy.so ]; then
+   ln -sf /usr/sbin/lighttpd /usr/lib/omni4g/lighttpd
+   ln -sf /usr/lib/lighttpd/mod_proxy.so /usr/lib/omni4g/mod_proxy.so
+  fi
+ fi
+ if [ -x /usr/lib/omni4g/lighttpd ] && [ -f /usr/lib/omni4g/mod_proxy.so ]; then
+  mkdir -p /usr/lib/omni4g/empty
+  put lanaddr /usr/lib/omni4g/lanaddr 644
+  put iface /etc/hotplug.d/iface/96-mtm-proxy 755
+  put proxy /etc/init.d/omni4g 755
+  /etc/init.d/omni4g enable
+  /etc/init.d/omni4g restart || echo 'Using direct modem access'
+ else
+  echo 'No local proxy. Using direct modem access.'
+ fi
 fi
 rm -f /tmp/luci-indexcache.*.json
 /etc/init.d/rpcd reload
